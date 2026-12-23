@@ -248,7 +248,7 @@ create_test_surface(uint32_t *surface_id, uint64_t *pixels_out)
 	    "<key>IOSurfaceBytesPerRow</key><integer size=\"32\">256</integer>"
 	    "<key>IOSurfacePixelFormat</key><integer size=\"32\">1111970369</integer>"
 	    "</dict>";
-	io_service_t root = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("IOCoreSurfaceRoot"));
+	io_service_t root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOCoreSurfaceRoot"));
 	if (root == 0) {
 		logmsg("sweetgpu-test: IOCoreSurfaceRoot not found\n");
 		return -1;
@@ -330,7 +330,7 @@ main(void)
 	g_console = fopen("/dev/console", "a");
 	logmsg("sweetgpu-test: starting (pid %d)\n", getpid());
 
-	io_service_t service = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("SweetGPU"));
+	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("SweetGPU"));
 	if (service == 0) {
 		logmsg("sweetgpu-test: SweetGPU service not found (boot with sweetgpu=8)\n");
 		return 1;

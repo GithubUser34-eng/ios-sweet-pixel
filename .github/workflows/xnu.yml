@@ -37,7 +37,7 @@ jobs:
     # Prefer macos-15 (macos-14 labels are gone on GitHub-hosted runners).
     # Pick the oldest installed Xcode so iig still matches xnu-8796 IORPC ABI
     # (newer iig emits IORPC.kernelContent, which this xnu lacks).
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
