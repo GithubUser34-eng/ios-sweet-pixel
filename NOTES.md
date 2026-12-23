@@ -1,5 +1,69 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Sunfish Pixel 4a active handoff (2026-12-22)
+
+**Repo/state:** working in `hellagarage/ios-sweet-pixel` clone at HEAD `d664edf`
+("Enable PM6150 USB charge path (patch 0113)"). Local uncommitted work now adds:
+- `xnu/patches/0114-sunfish-gpu-stage6u-userclient.patch` — Stage 6U
+  `SweetGPU` IOService + `SweetGPUUserClient` (sweet_gsvc.c wrapper), selectors
+  10–15, uid 0 + `sweetgpu=8` open check, every open logged, write-combined
+  IOBufferMemoryDescriptor BO maps, SweetSurface import (0046), fence-page
+  read-only mapping, close waits 2 s then frees BOs.
+- `tools/sweetgpu-test/sweetgpu-test.c` + LaunchDaemon plist and
+  `.github/workflows/sweetgpu-test.yml` (iOS 16 arm64 dynamic tool; not yet
+  built in CI).
+- Patch numbering: docs/GPU_A618_PLAN.md calls Stage 6U "0112", but 0112 is
+  already the WiFi probe in this fork, so the GPU user client is **0114**.
+
+**Device/phone:** Pixel 4a `sunfish`, serial `15251JEC202675`, panel
+1080x2340, Pixel 4a Android 13 vendor, iPhone X iOS 16.7.16 (20H392) userland,
+HFS+ root on `userdata` (`/dev/block/sda15`). Slot b active; boot with
+`fastboot boot shim-boot-bringup.img`; if instant Google-logo -> fastboot
+bounce, reset slot with `fastboot --set-active=a` then `--set-active=b` and
+retry. First boot to usable UI takes 15–20 min on Apple logo. Normal bringup
+boot-args: `ufsrw=1 rootrw=1 sweetfb_noconsole=1 sweetfb_hz=30`; GPU test adds
+`sweetgpu=8 sweetgmu=6 sweetcp=5 sweetzap=5 sweetsvc=7`.
+
+**Verified GPU milestone (2026-12-22):** extracted GPU firmware from phone
+`vendor_b` (`/dev/block/sda14`, offset sector 255360, 165450 sectors,
+677,683,200 B): `a630_sqe.fw` 32,136 B, `a618_gmu.bin` 20,480 B raw,
+`a615_zap.mdt` 6,860 B, `a615_zap.b02` 1,984 B. The 20 KiB GMU image fails at
+2B.3 (`expected 32768 = 16 KiB ITCM + 16 KiB DTCM`); zero-padding
+`a618_gmu.bin` to 32,768 B (SHA256 prefix `9ef10b2b179054fb`) makes all
+Stage 2B–6.7 steps pass. Full pass log:
+`c:\Users\dx\.deepai-code\scratch\2026-12-22-i-have-a-previous-opencode-3c06af51\fresh-gpufw3-decoded.txt`
+(pulled ring `fresh-ring-gpufw3.bin`, 511,041 B). Key log lines: all 6.1–6.6
+steps pass; 6.4/6.6/6.7 self-tests 0 bad pixels; DCVS 430 and 565 MHz acked
+(gx_gfx3d 429999/565003 kHz); 6.5 hang detector fired at 186 ms hardware /
+2004 ms software and resumed; `SWEET GSVC: service ready: chip_id 0x06010800
+gmem_size 0x80000 gmem_base 0x100000 cur 565003 kHz max 565000 kHz fence pa
+0x102599000 window 0x200000000 + 0x4000000`; `stage 6 done at 6.7
+(sweetsvc=7); the service stays ready`.
+
+**Why UI is still laggy:** `IOProviderClass IOAcceleratorES -> 0 found`;
+`SWEET FB: AppleCLCD ... presented as 828x1792 (scaled)` — CoreAnimation is
+still using its CPU renderer. Stage 6 kernel service is up and healthy; UI
+GPU acceleration needs Stage 6U user client + Stage 7 sweetgl/Mesa/EAGL.
+
+**Next actions:**
+1. Push this commit/branch to the user's GitHub fork of
+   `hellagarage/ios-sweet-pixel` and let `xnu.yml` build kernel (patch 0114)
+   and `sweetgpu-test.yml` build the tool. Local `gh` auth is invalid
+   (`401 Bad credentials`), `wsl.exe` now returns `Access is denied` from this
+   sandbox; the user must run WSL/push commands or authenticate.
+2. Fix any CI compile errors (new SweetGPU.cpp/user client and tool are
+   unbuilt; expected first-pass fixes around XNU IOKit method signatures).
+3. Boot kernel with GPU Stage 6U (`sweetsvc=7` + 0114) and deliver
+   `sweetgpu-test` to the root (owner decision: LaunchDaemon via root tweak or
+   payload RAM disk; destructive root edit needs user OK). Verify info block,
+   0 bad pixels for BO and imported IOSurface, bad submit refused, kernel log
+   no error bits.
+4. Implement Stage 7 (`sweetgl.dylib` = Mesa freedreno a618 + EAGL shim,
+   `DYLD_INSERT_LIBRARIES` into backboardd) per
+   `docs/GPU_A618_PLAN.md` Stage 7; licence decision still needed.
+5. Later wallpaper/WiFi/BT stages (`docs/WIFI_WCN3990_PLAN.md`; extracted
+   `wlanmdsp.mbn`, `bdwlan-sunfish.bin`).
+
 ## Agent handoff / active work (2026-10-15, latest)
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<

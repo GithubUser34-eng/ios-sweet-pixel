@@ -1,0 +1,669 @@
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -16,6 +16,7 @@
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -82,6 +82,11 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = SweetGPU;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetGPU;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -0,0 +1,642 @@
++/*
++ * Built-in SweetGPU user client for SWEET (docs/GPU_A618_PLAN.md stage 6U).
++ *
++ * Wraps the stage-6 kernel GPU service in sweet_gsvc.c. It is a debug-only
++ * interface: CB0 maps all of DRAM 1:1, so a process that can submit can touch
++ * all physical memory through the GPU. Therefore it opens only for uid 0 and
++ * only when the kernel was booted with sweetgpu=8, and every open is logged.
++ *
++ * Selectors:
++ *   10 bo new      scalar [size, flags] -> [handle, gpu_va, user_va]
++ *   11 bo free     scalar [handle] -> -
++ *   12 bo import   scalar [surface id] -> [handle, gpu_va, size]
++ *   13 submit      struct {count; {handle, offset, size_dw} x count} -> [seqno]
++ *   14 wait        scalar [seqno, timeout_ms] -> -
++ *   15 info        struct out {chip_id, gmem_size, gmem_base, cur_khz,
++ *                  max_khz, fence_user_va, last_retired, flags}
++ */
++#include "SweetSurface.h"
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++
++extern "C" {
++struct sweet_gsvc_ib {
++	uint32_t handle, offset, size_dw;
++};
++#define SWEET_GSVC_READY        1u
++#define SWEET_GSVC_DEAD         2u
++struct sweet_gsvc_info {
++	uint32_t chip_id, gmem_size, gmem_base;
++	uint32_t cur_khz, max_khz, last_retired, flags;
++	uint64_t fence_pa, window_base, window_size;
++};
++int sweet_gsvc_bo_import_pages(const uint64_t *pa, uint32_t npages, uint32_t *handle, uint64_t *gpu_va);
++int sweet_gsvc_bo_free(uint32_t handle);
++int sweet_gsvc_bo_sync(uint32_t handle);
++int sweet_gsvc_submit(const struct sweet_gsvc_ib *ibs, unsigned n, uint32_t *seq);
++int sweet_gsvc_wait(uint32_t seq, uint32_t timeout_ms);
++void sweet_gsvc_info(struct sweet_gsvc_info *info);
++}
++
++#define SGPU_MAX_BO             64u
++#define SGPU_BO_MAX_BYTES       (16u << 20)
++#define SGPU_GPU_PAGE           4096u   /* GPU/SMMU page; XNU's page_size may be 16 KiB */
++#define SGPU_MAX_IBS            16u
++#define SGPU_OPEN_WAIT_MS       2000u
++
++struct sgpu_info_out {
++	uint32_t chip_id;
++	uint32_t gmem_size;
++	uint32_t gmem_base;
++	uint32_t cur_khz;
++	uint32_t max_khz;
++	uint64_t fence_user_va;
++	uint32_t last_retired;
++	uint32_t flags;
++};
++
++struct sgpu_bo {
++	bool used;
++	uint32_t handle;
++	uint32_t size;
++	uint64_t gpu_va;
++	IOBufferMemoryDescriptor *mem;  /* owned BOs: pages live here */
++	IOMemoryMap *map;               /* owned BOs: write-combined user mapping */
++	SweetSurface *surface;          /* imported surfaces: retained */
++};
++
++class SweetGPU : public IOService {
++	OSDeclareDefaultStructors(SweetGPU);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetGPU, IOService);
++
++bool
++SweetGPU::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "SweetGPUUserClient");
++	registerService();
++	IOLog("SWEET GPU: SweetGPU user client published (uid 0 and sweetgpu=8 only)\n");
++	return true;
++}
++
++class SweetGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetGPUUserClient);
++
++	IOLock *fLock;
++	task_t fTask;
++	struct sgpu_bo fBos[SGPU_MAX_BO];
++	uint32_t fLastSeq;
++	IOMemoryDescriptor *fFenceMem;
++	IOMemoryMap *fFenceMap;
++
++	struct sgpu_bo *findBO(uint32_t handle);
++	IOReturn addOwnedBO(IOExternalMethodArguments *args, uint32_t size);
++	IOReturn addImportedBO(IOExternalMethodArguments *args, uint32_t surfaceID);
++	IOReturn freeBO(uint32_t handle);
++	void releaseAllBOs(void);
++	void releaseFence(void);
++	IOReturn doSubmit(IOExternalMethodArguments *args);
++	IOReturn doInfo(IOExternalMethodArguments *args);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityToken, UInt32 type) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetGPUUserClient, IOUserClient);
++
++static uint64_t sweet_gpu_logged;
++static bool sweet_gpu_high_logged;
++
++static void
++sgpu_log_unsupported(uint32_t selector)
++{
++	if (selector < 64u) {
++		if ((sweet_gpu_logged & (1ULL << selector)) != 0) {
++			return;
++		}
++		sweet_gpu_logged |= 1ULL << selector;
++	} else {
++		if (sweet_gpu_high_logged) {
++			return;
++		}
++		sweet_gpu_high_logged = true;
++	}
++	IOLog("SWEET GPU: unsupported selector %u\n", selector);
++}
++
++static IOReturn
++sgpu_errno(int e)
++{
++	switch (e) {
++	case 0:
++		return kIOReturnSuccess;
++	case EINVAL:
++		return kIOReturnBadArgument;
++	case ENOMEM:
++		return kIOReturnNoMemory;
++	case EBUSY:
++		return kIOReturnBusy;
++	case ENXIO:
++		return kIOReturnNotResponding;
++	case ETIMEDOUT:
++		return kIOReturnTimeout;
++	case EIO:
++		return kIOReturnIOError;
++	default:
++		return kIOReturnError;
++	}
++}
++
++static IOReturn
++sgpu_struct_in(IOExternalMethodArguments *args, void *buf, uint32_t len)
++{
++	if (args->structureInputDescriptor != NULL) {
++		if (args->structureInputDescriptor->getLength() < len) {
++			return kIOReturnBadArgument;
++		}
++		if (args->structureInputDescriptor->readBytes(0, buf, len) != kIOReturnSuccess) {
++			return kIOReturnBadArgument;
++		}
++		return kIOReturnSuccess;
++	}
++	if (args->structureInput == NULL || args->structureInputSize < len) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(buf, args->structureInput, len);
++	return kIOReturnSuccess;
++}
++
++static IOReturn
++sgpu_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
++{
++	if (args->structureOutputDescriptor != NULL) {
++		if (len > args->structureOutputDescriptor->getLength()) {
++			return kIOReturnNoSpace;
++		}
++		if (args->structureOutputDescriptor->writeBytes(0, buf, len) != kIOReturnSuccess) {
++			return kIOReturnBadArgument;
++		}
++		args->structureOutputDescriptorSize = len;
++		return kIOReturnSuccess;
++	}
++	if (args->structureOutput == NULL || len > args->structureOutputSize) {
++		return kIOReturnNoSpace;
++	}
++	memcpy(args->structureOutput, buf, len);
++	args->structureOutputSize = len;
++	return kIOReturnSuccess;
++}
++
++bool
++SweetGPUUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type)
++{
++	fLock = NULL;
++	fTask = NULL;
++	fLastSeq = 0;
++	fFenceMem = NULL;
++	fFenceMap = NULL;
++	bzero(fBos, sizeof(fBos));
++	if (!IOUserClient::initWithTask(owningTask, securityToken, type)) {
++		return false;
++	}
++
++	proc_t p = current_proc();
++	uid_t uid = kauth_cred_getuid(proc_ucred(p));
++	int pid = proc_pid(p);
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	int gpu_level = 0;
++	bool has_arg = PE_parse_boot_argn("sweetgpu", &gpu_level, sizeof(gpu_level));
++	bool allowed = uid == 0 && has_arg && gpu_level == 8;
++	IOLog("SWEET GPU: open %s pid %d uid %u sweetgpu=%d -> %s\n", name, pid, (unsigned)uid, gpu_level,
++	    allowed ? "allowed" : "denied");
++	if (!allowed) {
++		return false;
++	}
++
++	fLock = IOLockAlloc();
++	if (fLock == NULL) {
++		return false;
++	}
++	fTask = owningTask;
++	fLastSeq = 0;
++	fFenceMem = NULL;
++	fFenceMap = NULL;
++	bzero(fBos, sizeof(fBos));
++	return true;
++}
++
++void
++SweetGPUUserClient::releaseFence(void)
++{
++	OSSafeReleaseNULL(fFenceMap);
++	OSSafeReleaseNULL(fFenceMem);
++}
++
++struct sgpu_bo *
++SweetGPUUserClient::findBO(uint32_t handle)
++{
++	if (handle == 0) {
++		return NULL;
++	}
++	for (unsigned i = 0; i < SGPU_MAX_BO; ++i) {
++		if (fBos[i].used && fBos[i].handle == handle) {
++			return &fBos[i];
++		}
++	}
++	return NULL;
++}
++
++IOReturn
++SweetGPUUserClient::freeBO(uint32_t handle)
++{
++	IOLockLock(fLock);
++	struct sgpu_bo *bo = findBO(handle);
++	if (bo == NULL) {
++		IOLockUnlock(fLock);
++		return kIOReturnBadArgument;
++	}
++	int e = sweet_gsvc_bo_free(handle);
++	if (e == EBUSY) {
++		IOLockUnlock(fLock);
++		IOLog("SWEET GPU: bo %u still busy, not freed\n", handle);
++		return kIOReturnBusy;
++	}
++	if (e != 0 && e != EINVAL) {
++		IOLockUnlock(fLock);
++		return sgpu_errno(e);
++	}
++	OSSafeReleaseNULL(bo->map);
++	OSSafeReleaseNULL(bo->mem);
++	OSSafeReleaseNULL(bo->surface);
++	bo->used = false;
++	bo->handle = 0;
++	bo->size = 0;
++	bo->gpu_va = 0;
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++void
++SweetGPUUserClient::releaseAllBOs(void)
++{
++	if (fLock == NULL) {
++		return;
++	}
++	uint32_t handles[SGPU_MAX_BO];
++	unsigned n = 0;
++	IOLockLock(fLock);
++	for (unsigned i = 0; i < SGPU_MAX_BO; ++i) {
++		if (fBos[i].used) {
++			handles[n++] = fBos[i].handle;
++		}
++	}
++	IOLockUnlock(fLock);
++	for (unsigned i = 0; i < n; ++i) {
++		(void)freeBO(handles[i]);
++	}
++}
++
++IOReturn
++SweetGPUUserClient::addOwnedBO(IOExternalMethodArguments *args, uint32_t size)
++{
++	if (size == 0 || size > SGPU_BO_MAX_BYTES || args->scalarOutputCount < 3) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t ksize = (uint32_t)round_page(size);
++	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, ksize, page_size);
++	if (mem == NULL) {
++		return kIOReturnNoMemory;
++	}
++	bzero(mem->getBytesNoCopy(), ksize);
++
++	uint32_t npages = ksize / SGPU_GPU_PAGE;
++	uint32_t nbytes = npages * (uint32_t)sizeof(uint64_t);
++	uint64_t *pas = (uint64_t *)IOMallocData(nbytes);
++	if (pas == NULL) {
++		mem->release();
++		return kIOReturnNoMemory;
++	}
++	bool pages_ok = true;
++	for (uint32_t i = 0; i < npages; ++i) {
++		IOByteCount len = 0;
++		IOPhysicalAddress pa = mem->getPhysicalSegment((IOByteCount)i * SGPU_GPU_PAGE, &len);
++		if (pa == 0 || (pa & (SGPU_GPU_PAGE - 1u)) != 0 || len < SGPU_GPU_PAGE) {
++			pages_ok = false;
++			break;
++		}
++		pas[i] = (uint64_t)pa;
++	}
++	uint32_t handle = 0;
++	uint64_t gpu_va = 0;
++	int e = pages_ok ? sweet_gsvc_bo_import_pages(pas, npages, &handle, &gpu_va) : EINVAL;
++	IOFreeData(pas, nbytes);
++	if (e != 0) {
++		mem->release();
++		return sgpu_errno(e);
++	}
++
++	IOMemoryMap *map = mem->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
++	if (map == NULL) {
++		(void)sweet_gsvc_bo_free(handle);
++		mem->release();
++		return kIOReturnVMError;
++	}
++
++	IOLockLock(fLock);
++	unsigned slot = SGPU_MAX_BO;
++	for (unsigned i = 0; i < SGPU_MAX_BO; ++i) {
++		if (!fBos[i].used) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot == SGPU_MAX_BO) {
++		IOLockUnlock(fLock);
++		(void)sweet_gsvc_bo_free(handle);
++		map->release();
++		mem->release();
++		return kIOReturnNoResources;
++	}
++	fBos[slot] = (struct sgpu_bo){
++		.used = true, .handle = handle, .size = ksize, .gpu_va = gpu_va,
++		.mem = mem, .map = map, .surface = NULL,
++	};
++	IOLockUnlock(fLock);
++
++	args->scalarOutput[0] = handle;
++	args->scalarOutput[1] = gpu_va;
++	args->scalarOutput[2] = (uint64_t)map->getAddress();
++	args->scalarOutputCount = 3;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetGPUUserClient::addImportedBO(IOExternalMethodArguments *args, uint32_t surfaceID)
++{
++	if (args->scalarOutputCount < 3) {
++		return kIOReturnBadArgument;
++	}
++	SweetSurface *surface = sweet_surface_copy(surfaceID);
++	if (surface == NULL) {
++		return kIOReturnNotFound;
++	}
++	uint32_t size = surface->allocSize;
++	if (size == 0 || (size & (SGPU_GPU_PAGE - 1u)) != 0 || size > SGPU_BO_MAX_BYTES ||
++	    surface->memory == NULL) {
++		surface->release();
++		return kIOReturnBadArgument;
++	}
++	uint32_t npages = size / SGPU_GPU_PAGE;
++	uint32_t nbytes = npages * (uint32_t)sizeof(uint64_t);
++	uint64_t *pas = (uint64_t *)IOMallocData(nbytes);
++	if (pas == NULL) {
++		surface->release();
++		return kIOReturnNoMemory;
++	}
++	bool pages_ok = true;
++	for (uint32_t i = 0; i < npages; ++i) {
++		IOByteCount len = 0;
++		IOPhysicalAddress pa = surface->memory->getPhysicalSegment((IOByteCount)i * SGPU_GPU_PAGE, &len);
++		if (pa == 0 || (pa & (SGPU_GPU_PAGE - 1u)) != 0 || len < SGPU_GPU_PAGE) {
++			pages_ok = false;
++			break;
++		}
++		pas[i] = (uint64_t)pa;
++	}
++	uint32_t handle = 0;
++	uint64_t gpu_va = 0;
++	int e = pages_ok ? sweet_gsvc_bo_import_pages(pas, npages, &handle, &gpu_va) : EINVAL;
++	IOFreeData(pas, nbytes);
++	if (e != 0) {
++		surface->release();
++		return sgpu_errno(e);
++	}
++
++	IOLockLock(fLock);
++	unsigned slot = SGPU_MAX_BO;
++	for (unsigned i = 0; i < SGPU_MAX_BO; ++i) {
++		if (!fBos[i].used) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot == SGPU_MAX_BO) {
++		IOLockUnlock(fLock);
++		(void)sweet_gsvc_bo_free(handle);
++		surface->release();
++		return kIOReturnNoResources;
++	}
++	fBos[slot] = (struct sgpu_bo){
++		.used = true, .handle = handle, .size = size, .gpu_va = gpu_va,
++		.mem = NULL, .map = NULL, .surface = surface,
++	};
++	IOLockUnlock(fLock);
++
++	args->scalarOutput[0] = handle;
++	args->scalarOutput[1] = gpu_va;
++	args->scalarOutput[2] = size;
++	args->scalarOutputCount = 3;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetGPUUserClient::doSubmit(IOExternalMethodArguments *args)
++{
++	uint32_t inlen = args->structureInputDescriptor != NULL
++	    ? (uint32_t)args->structureInputDescriptor->getLength()
++	    : (uint32_t)args->structureInputSize;
++	if (inlen < 4u || inlen > 4u + SGPU_MAX_IBS * 12u || args->scalarOutputCount < 1) {
++		return kIOReturnBadArgument;
++	}
++	uint8_t buf[4u + SGPU_MAX_IBS * 12u];
++	IOReturn ret = sgpu_struct_in(args, buf, inlen);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	uint32_t count;
++	memcpy(&count, buf, 4);
++	if (count == 0 || count > SGPU_MAX_IBS || inlen != 4u + count * 12u) {
++		return kIOReturnBadArgument;
++	}
++	struct sweet_gsvc_ib ibs[SGPU_MAX_IBS];
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t *w = (uint32_t *)(buf + 4u + i * 12u);
++		ibs[i].handle = w[0];
++		ibs[i].offset = w[1];
++		ibs[i].size_dw = w[2];
++	}
++
++	IOLockLock(fLock);
++	for (uint32_t i = 0; i < count; ++i) {
++		if (findBO(ibs[i].handle) == NULL) {
++			IOLockUnlock(fLock);
++			return kIOReturnBadArgument;
++		}
++	}
++	uint32_t seq = 0;
++	int e = sweet_gsvc_submit(ibs, count, &seq);
++	if (e == 0 && (int32_t)(seq - fLastSeq) > 0) {
++		fLastSeq = seq;
++	}
++	IOLockUnlock(fLock);
++	if (e != 0) {
++		return sgpu_errno(e);
++	}
++	args->scalarOutput[0] = seq;
++	args->scalarOutputCount = 1;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetGPUUserClient::doInfo(IOExternalMethodArguments *args)
++{
++	struct sweet_gsvc_info kinfo;
++	sweet_gsvc_info(&kinfo);
++
++	IOLockLock(fLock);
++	if (fFenceMap == NULL && kinfo.fence_pa != 0 && (kinfo.fence_pa & (page_size - 1u)) == 0) {
++		IOMemoryDescriptor *mem = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)kinfo.fence_pa,
++		    page_size, kIODirectionIn);
++		if (mem != NULL) {
++			IOMemoryMap *map = mem->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
++			if (map != NULL) {
++				fFenceMem = mem;
++				fFenceMap = map;
++			} else {
++				mem->release();
++			}
++		}
++	}
++	uint64_t fence_user_va = fFenceMap != NULL ? (uint64_t)fFenceMap->getAddress() : 0;
++	IOLockUnlock(fLock);
++
++	struct sgpu_info_out out;
++	bzero(&out, sizeof(out));
++	out.chip_id = kinfo.chip_id;
++	out.gmem_size = kinfo.gmem_size;
++	out.gmem_base = kinfo.gmem_base;
++	out.cur_khz = kinfo.cur_khz;
++	out.max_khz = kinfo.max_khz;
++	out.fence_user_va = fence_user_va;
++	out.last_retired = kinfo.last_retired;
++	out.flags = kinfo.flags;
++	return sgpu_struct_out(args, &out, sizeof(out));
++}
++
++IOReturn
++SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++	if (args == NULL || fLock == NULL) {
++		return kIOReturnNotReady;
++	}
++	switch (selector) {
++	case 10: {
++		if (args->scalarInputCount < 2 || args->scalarOutputCount < 3) {
++			return kIOReturnBadArgument;
++		}
++		uint64_t size = args->scalarInput[0];
++		uint64_t flags = args->scalarInput[1];
++		if (flags != 0 || size == 0 || size > SGPU_BO_MAX_BYTES) {
++			return kIOReturnBadArgument;
++		}
++		return addOwnedBO(args, (uint32_t)size);
++	}
++	case 11: {
++		if (args->scalarInputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		return freeBO((uint32_t)args->scalarInput[0]);
++	}
++	case 12: {
++		if (args->scalarInputCount < 1 || args->scalarOutputCount < 3) {
++			return kIOReturnBadArgument;
++		}
++		return addImportedBO(args, (uint32_t)args->scalarInput[0]);
++	}
++	case 13:
++		return doSubmit(args);
++	case 14: {
++		if (args->scalarInputCount < 2) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t seq = (uint32_t)args->scalarInput[0];
++		uint32_t timeout_ms = (uint32_t)args->scalarInput[1];
++		int e = sweet_gsvc_wait(seq, timeout_ms);
++		if (e == 0) {
++			return kIOReturnSuccess;
++		}
++		if (e == ETIMEDOUT) {
++			return kIOReturnTimeout;
++		}
++		if (e == ENXIO) {
++			return kIOReturnNotResponding;
++		}
++		return kIOReturnBadArgument;
++	}
++	case 15:
++		return doInfo(args);
++	default:
++		sgpu_log_unsupported(selector);
++		return kIOReturnUnsupported;
++	}
++}
++
++IOReturn
++SweetGPUUserClient::clientClose(void)
++{
++	if (fLock != NULL) {
++		IOLockLock(fLock);
++		uint32_t seq = fLastSeq;
++		IOLockUnlock(fLock);
++		if (seq != 0) {
++			int e = sweet_gsvc_wait(seq, SGPU_OPEN_WAIT_MS);
++			if (e != 0) {
++				IOLog("SWEET GPU: close wait seq %u -> %d\n", seq, e);
++			}
++		}
++	}
++	releaseAllBOs();
++	releaseFence();
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++SweetGPUUserClient::free(void)
++{
++	releaseAllBOs();
++	releaseFence();
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOUserClient::free();
++}
++#endif /* SWEET */

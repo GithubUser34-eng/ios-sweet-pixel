@@ -1,0 +1,38 @@
+name: sweetgpu-test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/sweetgpu-test/**"
+      - ".github/workflows/sweetgpu-test.yml"
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sweetgpu-test
+        run: |
+          XC=$(ls -d /Applications/Xcode_15*.app 2>/dev/null | sort -V | head -1)
+          if [ -z "$XC" ]; then XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1); fi
+          export DEVELOPER_DIR="$XC/Contents/Developer"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          xcrun --sdk iphoneos --find clang
+          mkdir -p out
+          clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra \
+            -framework IOKit -framework CoreFoundation \
+            tools/sweetgpu-test/sweetgpu-test.c -o out/sweetgpu-test
+          file out/sweetgpu-test
+          otool -L out/sweetgpu-test || true
+          codesign --force --sign - out/sweetgpu-test
+          codesign -dv out/sweetgpu-test 2>&1 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sweetgpu-test
+          path: out/sweetgpu-test
